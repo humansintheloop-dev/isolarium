@@ -14,47 +14,69 @@ import (
 )
 
 const testContainerName = "isolarium-integration-test"
-const testImageTag = "isolarium-integration-test:latest"
+
+type testContainer struct {
+	t           *testing.T
+	runner      command.ExecRunner
+	name        string
+	imageTag    string
+	contextDir  string
+	metadataDir string
+	workDir     string
+}
+
+type containerPath string
+
+type containerCommand []string
+
+type worktreeHostPaths struct {
+	worktree string
+	mainRepo string
+}
+
+func newTestContainer(t *testing.T, name string) *testContainer {
+	c := &testContainer{
+		t:           t,
+		runner:      command.ExecRunner{},
+		name:        name,
+		imageTag:    name + ":latest",
+		contextDir:  buildDockerContext(t),
+		metadataDir: t.TempDir(),
+		workDir:     t.TempDir(),
+	}
+	c.remove()
+	return c
+}
+
+func newDefaultTestContainer(t *testing.T) *testContainer {
+	return newTestContainer(t, testContainerName)
+}
 
 func TestContainerLifecycle_Integration(t *testing.T) {
-	runner := command.ExecRunner{}
-	cleanupContainer(runner)
+	c := newDefaultTestContainer(t)
+	c.writeMarkerFile()
 
-	workDir := t.TempDir()
-	writeMarkerFile(t, workDir)
-	contextDir := buildDockerContext(t)
-	defer os.RemoveAll(contextDir)
-
-	metadataDir := t.TempDir()
-
-	createContainer(t, runner, metadataDir, workDir, contextDir)
-	verifyContainerRunning(t, runner)
-	verifyMountedFilesVisible(t, runner)
-	destroyContainer(t, runner, metadataDir)
-	verifyContainerGone(t, runner)
+	c.create()
+	c.verifyRunning()
+	c.verifyMountedFilesVisible()
+	c.destroy()
+	c.verifyGone()
 }
 
 func TestContainerSecurityFlags_Integration(t *testing.T) {
-	runner := command.ExecRunner{}
-	cleanupContainer(runner)
+	c := newDefaultTestContainer(t)
 
-	workDir := t.TempDir()
-	contextDir := buildDockerContext(t)
-	defer os.RemoveAll(contextDir)
+	c.create()
+	defer c.remove()
 
-	metadataDir := t.TempDir()
-
-	createContainer(t, runner, metadataDir, workDir, contextDir)
-	defer cleanupContainer(runner)
-
-	verifyNonRootUser(t, runner)
-	verifyCapabilitiesDropped(t, runner)
+	c.verifyNonRootUser()
+	c.verifyCapabilitiesDropped()
 }
 
-func writeMarkerFile(t *testing.T, workDir string) {
-	t.Helper()
-	if err := os.WriteFile(filepath.Join(workDir, "marker.txt"), []byte("integration-test"), 0644); err != nil {
-		t.Fatalf("failed to write marker file: %v", err)
+func (c *testContainer) writeMarkerFile() {
+	c.t.Helper()
+	if err := os.WriteFile(filepath.Join(c.workDir, "marker.txt"), []byte("integration-test"), 0644); err != nil {
+		c.t.Fatalf("failed to write marker file: %v", err)
 	}
 }
 
@@ -64,298 +86,301 @@ func buildDockerContext(t *testing.T) string {
 	if err != nil {
 		t.Fatalf("failed to write Docker context: %v", err)
 	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	return dir
 }
 
-func createContainer(t *testing.T, runner command.ExecRunner, metadataDir, workDir, contextDir string) {
-	t.Helper()
+func (c *testContainer) create() {
+	c.t.Helper()
 	creator := &Creator{
-		Runner:      runner,
-		MetadataDir: metadataDir,
-		ImageTag:    testImageTag,
+		Runner:      c.runner,
+		MetadataDir: c.metadataDir,
+		ImageTag:    c.imageTag,
 	}
-	if err := creator.Create(testContainerName, workDir, contextDir); err != nil {
-		t.Fatalf("Create failed: %v", err)
-	}
-}
-
-func verifyContainerRunning(t *testing.T, runner command.ExecRunner) {
-	t.Helper()
-	checker := &StateChecker{Runner: runner}
-	state := checker.GetState(testContainerName)
-	if state != "running" {
-		t.Fatalf("expected container state 'running', got %q", state)
+	if err := creator.Create(c.name, c.workDir, c.contextDir); err != nil {
+		c.t.Fatalf("Create failed: %v", err)
 	}
 }
 
-func verifyMountedFilesVisible(t *testing.T, runner command.ExecRunner) {
-	t.Helper()
-	args := BuildExecCommand(testContainerName, nil, []string{"cat", "/home/isolarium/repo/marker.txt"})
-	output, err := runner.Run(args[0], args[1:]...)
-	if err != nil {
-		t.Fatalf("exec cat marker.txt failed: %v", err)
-	}
-	if !strings.Contains(string(output), "integration-test") {
-		t.Errorf("expected marker file content 'integration-test', got %q", string(output))
-	}
-}
-
-func destroyContainer(t *testing.T, runner command.ExecRunner, metadataDir string) {
-	t.Helper()
+func (c *testContainer) destroy() {
+	c.t.Helper()
 	destroyer := &Destroyer{
-		Runner:      runner,
-		MetadataDir: metadataDir,
+		Runner:      c.runner,
+		MetadataDir: c.metadataDir,
 	}
-	if err := destroyer.Destroy(testContainerName); err != nil {
-		t.Fatalf("Destroy failed: %v", err)
-	}
-}
-
-func verifyContainerGone(t *testing.T, runner command.ExecRunner) {
-	t.Helper()
-	checker := &StateChecker{Runner: runner}
-	state := checker.GetState(testContainerName)
-	if state != "none" {
-		t.Errorf("expected container state 'none' after destroy, got %q", state)
+	if err := destroyer.Destroy(c.name); err != nil {
+		c.t.Fatalf("Destroy failed: %v", err)
 	}
 }
 
-func verifyNonRootUser(t *testing.T, runner command.ExecRunner) {
-	t.Helper()
-	args := BuildExecCommand(testContainerName, nil, []string{"whoami"})
-	output, err := runner.Run(args[0], args[1:]...)
+func (c *testContainer) remove() {
+	_, _ = c.runner.Run("docker", "rm", "-f", c.name)
+}
+
+func (c *testContainer) removeImage() {
+	_, _ = c.runner.Run("docker", "rmi", "-f", c.imageTag)
+}
+
+func (c *testContainer) exec(cmd containerCommand) ([]byte, error) {
+	args := BuildExecCommand(c.name, nil, cmd)
+	return c.runner.Run(args[0], args[1:]...)
+}
+
+func (c *testContainer) execOrFail(cmd containerCommand) string {
+	c.t.Helper()
+	output, err := c.exec(cmd)
 	if err != nil {
-		t.Fatalf("exec whoami failed: %v", err)
+		c.t.Fatalf("%v failed inside container: %v\noutput: %s", cmd, err, output)
 	}
-	user := strings.TrimSpace(string(output))
-	if user == "root" {
-		t.Error("container is running as root, expected non-root user")
+	return string(output)
+}
+
+func (c *testContainer) state() string {
+	checker := &StateChecker{Runner: c.runner}
+	return checker.GetState(c.name)
+}
+
+func (c *testContainer) verifyRunning() {
+	c.t.Helper()
+	if state := c.state(); state != "running" {
+		c.t.Fatalf("expected container state 'running', got %q", state)
 	}
 }
 
-func verifyCapabilitiesDropped(t *testing.T, runner command.ExecRunner) {
-	t.Helper()
-	args := BuildExecCommand(testContainerName, nil, []string{"cat", "/proc/1/status"})
-	output, err := runner.Run(args[0], args[1:]...)
-	if err != nil {
-		t.Fatalf("exec cat /proc/1/status failed: %v", err)
+func (c *testContainer) verifyGone() {
+	c.t.Helper()
+	if state := c.state(); state != "none" {
+		c.t.Errorf("expected container state 'none' after destroy, got %q", state)
 	}
-	for _, line := range strings.Split(string(output), "\n") {
+}
+
+func (c *testContainer) verifyMountedFilesVisible() {
+	c.t.Helper()
+	output := c.execOrFail(containerCommand{"cat", "/home/isolarium/repo/marker.txt"})
+	if !strings.Contains(output, "integration-test") {
+		c.t.Errorf("expected marker file content 'integration-test', got %q", output)
+	}
+}
+
+func (c *testContainer) verifyNonRootUser() {
+	c.t.Helper()
+	if user := strings.TrimSpace(c.execOrFail(containerCommand{"whoami"})); user == "root" {
+		c.t.Error("container is running as root, expected non-root user")
+	}
+}
+
+func (c *testContainer) verifyCapabilitiesDropped() {
+	c.t.Helper()
+	capValue, found := procStatus(c.execOrFail(containerCommand{"cat", "/proc/1/status"})).effectiveCapabilities()
+	if !found {
+		c.t.Error("CapEff line not found in /proc/1/status")
+		return
+	}
+	if capValue != "0000000000000000" {
+		c.t.Errorf("expected all capabilities dropped (CapEff: 0000000000000000), got CapEff: %s", capValue)
+	}
+}
+
+type procStatus string
+
+func (s procStatus) effectiveCapabilities() (string, bool) {
+	for _, line := range strings.Split(string(s), "\n") {
 		if strings.HasPrefix(line, "CapEff:") {
-			capValue := strings.TrimSpace(strings.TrimPrefix(line, "CapEff:"))
-			if capValue != "0000000000000000" {
-				t.Errorf("expected all capabilities dropped (CapEff: 0000000000000000), got CapEff: %s", capValue)
-			}
-			return
+			return strings.TrimSpace(strings.TrimPrefix(line, "CapEff:")), true
 		}
 	}
-	t.Error("CapEff line not found in /proc/1/status")
+	return "", false
 }
 
 func TestDockerfileCreatesSymlinkHierarchyForWorktreeBuildArgs_Integration(t *testing.T) {
-	runner := command.ExecRunner{}
-	containerName := "isolarium-worktree-test"
-	imageTag := "isolarium-worktree-test:latest"
-	runner.Run("docker", "rm", "-f", containerName)
+	c := newTestContainer(t, "isolarium-worktree-test")
 
-	worktreeHostPath := "/Users/dev/src/myproject-wt-feature"
-	mainRepoHostPath := "/Users/dev/src/myproject"
+	paths := worktreeHostPaths{
+		worktree: "/Users/dev/src/myproject-wt-feature",
+		mainRepo: "/Users/dev/src/myproject",
+	}
 
-	contextDir := buildDockerContext(t)
-	defer os.RemoveAll(contextDir)
+	c.buildImageWithWorktreeArgs(paths)
+	defer c.removeImage()
 
-	buildImageWithWorktreeArgs(t, runner, imageTag, contextDir, worktreeHostPath, mainRepoHostPath)
-	defer runner.Run("docker", "rmi", "-f", imageTag)
+	c.start(nil)
+	defer c.remove()
 
-	startMinimalContainer(t, runner, containerName, imageTag)
-	defer runner.Run("docker", "rm", "-f", containerName)
-
-	verifySymlinkTarget(t, runner, containerName, worktreeHostPath, "/home/isolarium/repo")
-	verifySymlinkTarget(t, runner, containerName, mainRepoHostPath, "/home/isolarium/main-repo")
-	verifyParentDirectoriesAreMode555(t, runner, containerName, worktreeHostPath)
-	verifyParentDirectoriesAreMode555(t, runner, containerName, mainRepoHostPath)
+	c.verifySymlinkTarget(containerPath(paths.worktree), "/home/isolarium/repo")
+	c.verifySymlinkTarget(containerPath(paths.mainRepo), "/home/isolarium/main-repo")
+	c.verifyParentDirectoriesAreMode555(containerPath(paths.worktree))
+	c.verifyParentDirectoriesAreMode555(containerPath(paths.mainRepo))
 }
 
 func TestDockerfileCreatesNoSymlinksWithoutBuildArgs_Integration(t *testing.T) {
-	runner := command.ExecRunner{}
-	containerName := "isolarium-no-worktree-test"
-	imageTag := "isolarium-no-worktree-test:latest"
-	runner.Run("docker", "rm", "-f", containerName)
+	c := newTestContainer(t, "isolarium-no-worktree-test")
 
-	contextDir := buildDockerContext(t)
-	defer os.RemoveAll(contextDir)
+	c.buildImage(nil)
+	defer c.removeImage()
 
-	buildImageWithoutWorktreeArgs(t, runner, imageTag, contextDir)
-	defer runner.Run("docker", "rmi", "-f", imageTag)
+	c.start(nil)
+	defer c.remove()
 
-	startMinimalContainer(t, runner, containerName, imageTag)
-	defer runner.Run("docker", "rm", "-f", containerName)
-
-	verifyNoSymlinkAt(t, runner, containerName, "/Users")
+	c.verifyNoFileAt("/Users")
 }
 
-func buildImageWithWorktreeArgs(t *testing.T, runner command.ExecRunner, imageTag, contextDir, worktreeHostPath, mainRepoHostPath string) {
-	t.Helper()
-	_, err := runner.Run("docker", "build", "-t", imageTag,
-		"--build-arg", "WORKTREE_HOST_PATH="+worktreeHostPath,
-		"--build-arg", "MAIN_REPO_HOST_PATH="+mainRepoHostPath,
-		contextDir)
-	if err != nil {
-		t.Fatalf("failed to build image with worktree args: %v", err)
+type dockerOptions []string
+
+func (c *testContainer) buildImageWithWorktreeArgs(paths worktreeHostPaths) {
+	c.t.Helper()
+	c.buildImage(dockerOptions{
+		"--build-arg", "WORKTREE_HOST_PATH=" + paths.worktree,
+		"--build-arg", "MAIN_REPO_HOST_PATH=" + paths.mainRepo,
+	})
+}
+
+func (c *testContainer) buildImage(buildArgs dockerOptions) {
+	c.t.Helper()
+	args := append([]string{"build", "-t", c.imageTag}, buildArgs...)
+	if output, err := c.runner.Run("docker", append(args, c.contextDir)...); err != nil {
+		c.t.Fatalf("failed to build image: %v\noutput: %s", err, output)
 	}
 }
 
-func buildImageWithoutWorktreeArgs(t *testing.T, runner command.ExecRunner, imageTag, contextDir string) {
-	t.Helper()
-	_, err := runner.Run("docker", "build", "-t", imageTag, contextDir)
-	if err != nil {
-		t.Fatalf("failed to build image without worktree args: %v", err)
+func (c *testContainer) start(volumeArgs dockerOptions) {
+	c.t.Helper()
+	args := append([]string{"run", "-d", "--name", c.name}, volumeArgs...)
+	if output, err := c.runner.Run("docker", append(args, c.imageTag)...); err != nil {
+		c.t.Fatalf("failed to start container: %v\noutput: %s", err, output)
 	}
 }
 
-func startMinimalContainer(t *testing.T, runner command.ExecRunner, containerName, imageTag string) {
-	t.Helper()
-	_, err := runner.Run("docker", "run", "-d", "--name", containerName, imageTag)
-	if err != nil {
-		t.Fatalf("failed to start container: %v", err)
-	}
+func (c *testContainer) startWithWorktreeMounts(paths worktreeHostPaths) {
+	c.t.Helper()
+	c.start(dockerOptions{
+		"-v", fmt.Sprintf("%s:/home/isolarium/repo", paths.worktree),
+		"-v", fmt.Sprintf("%s:/home/isolarium/main-repo", paths.mainRepo),
+	})
 }
 
-func verifySymlinkTarget(t *testing.T, runner command.ExecRunner, containerName, symlinkPath, expectedTarget string) {
-	t.Helper()
-	args := BuildExecCommand(containerName, nil, []string{"readlink", symlinkPath})
-	output, err := runner.Run(args[0], args[1:]...)
-	if err != nil {
-		t.Fatalf("readlink %s failed: %v", symlinkPath, err)
-	}
-	actual := strings.TrimSpace(string(output))
+func (c *testContainer) verifySymlinkTarget(symlinkPath, expectedTarget containerPath) {
+	c.t.Helper()
+	actual := containerPath(strings.TrimSpace(c.execOrFail(containerCommand{"readlink", string(symlinkPath)})))
 	if actual != expectedTarget {
-		t.Errorf("expected symlink %s -> %s, got -> %s", symlinkPath, expectedTarget, actual)
+		c.t.Errorf("expected symlink %s -> %s, got -> %s", symlinkPath, expectedTarget, actual)
 	}
 }
 
-func verifyParentDirectoriesAreMode555(t *testing.T, runner command.ExecRunner, containerName, path string) {
-	t.Helper()
-	parent := filepath.Dir(path)
-	for parent != "/" {
-		args := BuildExecCommand(containerName, nil, []string{"stat", "-c", "%a", parent})
-		output, err := runner.Run(args[0], args[1:]...)
-		if err != nil {
-			t.Fatalf("stat %s failed: %v", parent, err)
+func (c *testContainer) verifyParentDirectoriesAreMode555(path containerPath) {
+	c.t.Helper()
+	for parent := filepath.Dir(string(path)); parent != "/"; parent = filepath.Dir(parent) {
+		if mode := strings.TrimSpace(c.execOrFail(containerCommand{"stat", "-c", "%a", parent})); mode != "555" {
+			c.t.Errorf("expected directory %s to have mode 555, got %s", parent, mode)
 		}
-		mode := strings.TrimSpace(string(output))
-		if mode != "555" {
-			t.Errorf("expected directory %s to have mode 555, got %s", parent, mode)
-		}
-		parent = filepath.Dir(parent)
 	}
 }
 
-func verifyNoSymlinkAt(t *testing.T, runner command.ExecRunner, containerName, path string) {
-	t.Helper()
-	args := BuildExecCommand(containerName, nil, []string{"test", "-e", path})
-	_, err := runner.Run(args[0], args[1:]...)
-	if err == nil {
-		t.Errorf("expected %s to not exist in container without worktree args", path)
+func (c *testContainer) verifyNoFileAt(path containerPath) {
+	c.t.Helper()
+	if _, err := c.exec(containerCommand{"test", "-e", string(path)}); err == nil {
+		c.t.Errorf("expected %s to not exist in container without worktree args", path)
 	}
-}
-
-func cleanupContainer(runner command.ExecRunner) {
-	runner.Run("docker", "rm", "-f", testContainerName)
 }
 
 func TestWorktreeGitOperationsWork_Integration(t *testing.T) {
-	runner := command.ExecRunner{}
-	containerName := "isolarium-worktree-git-ops-test"
-	imageTag := "isolarium-worktree-git-ops-test:latest"
-	runner.Run("docker", "rm", "-f", containerName)
+	c := newTestContainer(t, "isolarium-worktree-git-ops-test")
 
-	repoDir := createTempGitRepoForIntegration(t)
-	worktreeDir := createWorktreeForIntegration(t, repoDir)
+	paths := createRepoWithWorktreeForIntegration(t)
 
-	contextDir := buildDockerContext(t)
-	defer os.RemoveAll(contextDir)
+	c.buildImageWithWorktreeArgs(paths)
+	defer c.removeImage()
 
-	buildImageWithWorktreeArgs(t, runner, imageTag, contextDir, worktreeDir, repoDir)
-	defer runner.Run("docker", "rmi", "-f", imageTag)
+	c.startWithWorktreeMounts(paths)
+	defer c.remove()
 
-	startContainerWithWorktreeMounts(t, runner, containerName, imageTag, worktreeDir, repoDir)
-	defer runner.Run("docker", "rm", "-f", containerName)
-
-	verifyGitStatusSucceeds(t, runner, containerName, worktreeDir)
-	verifySymlinkExistsAtHostPath(t, runner, containerName, worktreeDir)
+	c.execOrFail(containerCommand{"git", "-C", paths.worktree, "status"})
+	c.verifySymlinkExistsAt(containerPath(paths.worktree))
 }
 
-func createTempGitRepoForIntegration(t *testing.T) string {
+type gitRepo struct {
+	t   *testing.T
+	dir string
+}
+
+type gitArgs []string
+
+func createRepoWithWorktreeForIntegration(t *testing.T) worktreeHostPaths {
 	t.Helper()
-	dir := resolveSymlinks(t, t.TempDir())
-	runGitOrFail(t, dir, "init")
-	runGitOrFail(t, dir, "config", "user.email", "test@test.com")
-	runGitOrFail(t, dir, "config", "user.name", "Test User")
-	testFile := filepath.Join(dir, "test.txt")
-	if err := os.WriteFile(testFile, []byte("test content"), 0644); err != nil {
+	repo := gitRepo{t: t, dir: resolvedTempDir(t)}
+	repo.git(gitArgs{"init"})
+	repo.git(gitArgs{"config", "user.email", "test@test.com"})
+	repo.git(gitArgs{"config", "user.name", "Test User"})
+	if err := os.WriteFile(filepath.Join(repo.dir, "test.txt"), []byte("test content"), 0644); err != nil {
 		t.Fatalf("failed to create test file: %v", err)
 	}
-	runGitOrFail(t, dir, "add", "test.txt")
-	runGitOrFail(t, dir, "commit", "-m", "initial commit")
-	return dir
+	repo.git(gitArgs{"add", "test.txt"})
+	repo.git(gitArgs{"commit", "-m", "initial commit"})
+
+	worktreeDir := filepath.Join(resolvedTempDir(t), "my-worktree")
+	repo.git(gitArgs{"worktree", "add", worktreeDir, "-b", "worktree-branch"})
+	return worktreeHostPaths{worktree: worktreeDir, mainRepo: repo.dir}
 }
 
-func createWorktreeForIntegration(t *testing.T, repoDir string) string {
-	t.Helper()
-	worktreeDir := filepath.Join(resolveSymlinks(t, t.TempDir()), "my-worktree")
-	runGitOrFail(t, repoDir, "worktree", "add", worktreeDir, "-b", "worktree-branch")
-	return worktreeDir
-}
-
-func runGitOrFail(t *testing.T, dir string, args ...string) {
-	t.Helper()
+func (r gitRepo) git(args gitArgs) {
+	r.t.Helper()
 	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
+	cmd.Dir = r.dir
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("git %v failed: %v\n%s", args, err, output)
+		r.t.Fatalf("git %v failed: %v\n%s", args, err, output)
 	}
 }
 
-func resolveSymlinks(t *testing.T, path string) string {
+func resolvedTempDir(t *testing.T) string {
 	t.Helper()
-	resolved, err := filepath.EvalSymlinks(path)
+	resolved, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
-		t.Fatalf("failed to resolve symlinks for %q: %v", path, err)
+		t.Fatalf("failed to resolve symlinks for temp dir: %v", err)
 	}
 	return resolved
 }
 
-func startContainerWithWorktreeMounts(t *testing.T, runner command.ExecRunner, containerName, imageTag, worktreeDir, mainRepoDir string) {
-	t.Helper()
-	_, err := runner.Run("docker", "run", "-d",
-		"--name", containerName,
-		"-v", fmt.Sprintf("%s:/home/isolarium/repo", worktreeDir),
-		"-v", fmt.Sprintf("%s:/home/isolarium/main-repo", mainRepoDir),
-		imageTag)
-	if err != nil {
-		t.Fatalf("failed to start container with worktree mounts: %v", err)
+func (c *testContainer) verifySymlinkExistsAt(path containerPath) {
+	c.t.Helper()
+	if output := c.execOrFail(containerCommand{"ls", "-la", string(path)}); !strings.Contains(output, "->") {
+		c.t.Errorf("expected symlink at %s, ls output: %s", path, output)
 	}
 }
 
-func verifyGitStatusSucceeds(t *testing.T, runner command.ExecRunner, containerName, worktreeDir string) {
-	t.Helper()
-	args := BuildExecCommand(containerName, nil, []string{"git", "-C", worktreeDir, "status"})
-	output, err := runner.Run(args[0], args[1:]...)
-	if err != nil {
-		t.Fatalf("git status failed inside container at worktree path %s: %v\noutput: %s", worktreeDir, err, output)
+func TestMarkOnboardingCompletePreservesExistingConfig_Integration(t *testing.T) {
+	c := newDefaultTestContainer(t)
+
+	c.create()
+	defer c.remove()
+
+	c.execOrFail(containerCommand{"bash", "-c", `echo '{"firstStartVersion": "2.1.241"}' > /home/isolarium/.claude.json`})
+
+	if err := MarkOnboardingComplete(c.name); err != nil {
+		t.Fatalf("MarkOnboardingComplete failed: %v", err)
 	}
+
+	c.verifyClaudeConfigContains(`"hasCompletedOnboarding": true`, `"firstStartVersion": "2.1.241"`)
 }
 
-func verifySymlinkExistsAtHostPath(t *testing.T, runner command.ExecRunner, containerName, worktreeDir string) {
-	t.Helper()
-	args := BuildExecCommand(containerName, nil, []string{"ls", "-la", worktreeDir})
-	output, err := runner.Run(args[0], args[1:]...)
-	if err != nil {
-		t.Fatalf("ls -la %s failed inside container: %v", worktreeDir, err)
+func TestMarkOnboardingCompleteCreatesMissingConfig_Integration(t *testing.T) {
+	c := newDefaultTestContainer(t)
+
+	c.create()
+	defer c.remove()
+
+	if err := MarkOnboardingComplete(c.name); err != nil {
+		t.Fatalf("MarkOnboardingComplete failed: %v", err)
 	}
-	if !strings.Contains(string(output), "->") {
-		t.Errorf("expected symlink at %s, ls output: %s", worktreeDir, output)
+
+	c.verifyClaudeConfigContains(`"hasCompletedOnboarding": true`)
+}
+
+func (c *testContainer) verifyClaudeConfigContains(expected ...string) {
+	c.t.Helper()
+	config := c.execOrFail(containerCommand{"cat", "/home/isolarium/.claude.json"})
+	for _, fragment := range expected {
+		if !strings.Contains(config, fragment) {
+			c.t.Errorf("expected .claude.json to contain %s, got %s", fragment, config)
+		}
 	}
 }

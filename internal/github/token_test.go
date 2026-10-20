@@ -6,8 +6,10 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,25 +42,35 @@ func TestTokenMinter_CreateJWT(t *testing.T) {
 		t.Fatalf("failed to create JWT: %v", err)
 	}
 
-	// Parse and validate the JWT
+	claims := parseJWTClaims(t, jwtToken, &minter.privateKey.PublicKey)
+	assertIssuerIs(t, claims, "12345")
+	assertExpiresInAboutTenMinutes(t, claims)
+}
+
+func parseJWTClaims(t *testing.T, jwtToken string, publicKey *rsa.PublicKey) jwt.MapClaims {
+	t.Helper()
 	token, err := jwt.Parse(jwtToken, func(token *jwt.Token) (interface{}, error) {
-		return &minter.privateKey.PublicKey, nil
+		return publicKey, nil
 	})
 	if err != nil {
 		t.Fatalf("failed to parse JWT: %v", err)
 	}
-
 	claims, ok := token.Claims.(jwt.MapClaims)
 	if !ok {
 		t.Fatal("failed to get claims")
 	}
+	return claims
+}
 
-	// Check issuer is app ID
-	if claims["iss"] != "12345" {
-		t.Errorf("expected iss '12345', got '%v'", claims["iss"])
+func assertIssuerIs(t *testing.T, claims jwt.MapClaims, appID string) {
+	t.Helper()
+	if claims["iss"] != appID {
+		t.Errorf("expected iss '%s', got '%v'", appID, claims["iss"])
 	}
+}
 
-	// Check expiry is ~10 minutes in the future
+func assertExpiresInAboutTenMinutes(t *testing.T, claims jwt.MapClaims) {
+	t.Helper()
 	exp, ok := claims["exp"].(float64)
 	if !ok {
 		t.Fatal("exp claim not found")
@@ -170,8 +182,18 @@ func TestTokenMinter_AppNotInstalled(t *testing.T) {
 	if err == nil {
 		t.Error("expected error when app not installed")
 	}
-	if err != ErrAppNotInstalled {
+	if !errors.Is(err, ErrAppNotInstalled) {
 		t.Errorf("expected ErrAppNotInstalled, got: %v", err)
+	}
+	assertErrorMentions(t, err, project.GitHubOrg+"/private-repo", "12345")
+}
+
+func assertErrorMentions(t *testing.T, err error, expected ...string) {
+	t.Helper()
+	for _, e := range expected {
+		if !strings.Contains(err.Error(), e) {
+			t.Errorf("expected error to mention %q, got: %v", e, err)
+		}
 	}
 }
 

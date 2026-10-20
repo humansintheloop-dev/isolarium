@@ -88,7 +88,7 @@ func (m *TokenMinter) getInstallationID(owner, repo string) (int64, error) {
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusNotFound {
-		return 0, ErrAppNotInstalled
+		return 0, m.appNotInstalledError(owner, repo)
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -103,6 +103,12 @@ func (m *TokenMinter) getInstallationID(owner, repo string) (int64, error) {
 	}
 
 	return result.ID, nil
+}
+
+func (m *TokenMinter) appNotInstalledError(owner, repo string) error {
+	return fmt.Errorf("%w: GitHub App ID %s has no installation on %s/%s (GET %s/repos/%s/%s/installation returned 404). "+
+		"Install the app on that repository, or check that GITHUB_APP_ID and the git remote URL are correct",
+		ErrAppNotInstalled, m.appID, owner, repo, m.apiURL, owner, repo)
 }
 
 // createAccessToken mints an installation access token

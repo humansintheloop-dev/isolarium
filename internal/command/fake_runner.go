@@ -71,6 +71,10 @@ func (e *commandExpectation) Fails(err error) {
 	e.runner.commands[e.key] = &commandResponse{err: err}
 }
 
+func (e *commandExpectation) FailsWithOutput(output string, err error) {
+	e.runner.commands[e.key] = &commandResponse{output: []byte(output), err: err}
+}
+
 func (f *FakeRunner) Run(name string, args ...string) ([]byte, error) {
 	actual := commandLine(append([]string{name}, args...))
 	f.calls = append(f.calls, actual)

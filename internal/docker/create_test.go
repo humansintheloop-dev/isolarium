@@ -132,3 +132,69 @@ type fakeExecError struct {
 func (e *fakeExecError) Error() string {
 	return e.msg
 }
+
+func TestCreateExplainsDockerMountFailure(t *testing.T) {
+	err := createWithFailedContainerStart(t,
+		"docker: Error response from daemon: error while creating mount source path "+
+			"'/host_mnt/home/user/project': mkdir /host_mnt/home/user: operation not permitted\n")
+
+	assertErrorContains(t, err, "docker could not mount the work directory /home/user/project")
+	assertErrorContains(t, err, "--work-directory")
+	assertErrorContains(t, err, "operation not permitted")
+}
+
+func TestCreateExplainsDockerMountDeniedFailure(t *testing.T) {
+	err := createWithFailedContainerStart(t,
+		"docker: Error response from daemon: Mounts denied: The path /home/user/project "+
+			"is not shared from the host and is not known to Docker.\n")
+
+	assertErrorContains(t, err, "docker could not mount the work directory /home/user/project")
+	assertErrorContains(t, err, "is not shared from the host")
+}
+
+func TestCreateIncludesDockerOutputForOtherStartFailures(t *testing.T) {
+	err := createWithFailedContainerStart(t,
+		"docker: Error response from daemon: Conflict. The container name \"/my-env\" is already in use\n")
+
+	assertErrorContains(t, err, "is already in use")
+	if strings.Contains(err.Error(), "docker could not mount") {
+		t.Errorf("did not expect mount guidance for an unrelated failure, got %q", err.Error())
+	}
+}
+
+func createWithFailedContainerStart(t *testing.T, dockerOutput string) error {
+	t.Helper()
+	metadataDir := t.TempDir()
+
+	runner := command.NewFakeRunner(t)
+	runner.OnCommand("docker", "info").Returns("")
+	hostUID := fmt.Sprintf("HOST_UID=%d", os.Getuid())
+	runner.OnCommand("docker", "build", "-t", "isolarium:latest", "--build-arg", hostUID, metadataDir).Returns("")
+	runner.OnCommand("docker", "run", "-d",
+		"--name", "my-env",
+		"--cap-drop=ALL",
+		"--security-opt=no-new-privileges",
+		"-v", "/home/user/project:/home/isolarium/repo",
+		"-v", knownHostsVolume(),
+		"isolarium:latest",
+	).FailsWithOutput(dockerOutput, &fakeExecError{msg: "exit status 125"})
+
+	creator := &Creator{
+		Runner:      runner,
+		MetadataDir: metadataDir,
+		ImageTag:    "isolarium:latest",
+	}
+
+	err := creator.Create("my-env", "/home/user/project", metadataDir)
+	if err == nil {
+		t.Fatal("expected error when the container fails to start")
+	}
+	return err
+}
+
+func assertErrorContains(t *testing.T, err error, expected string) {
+	t.Helper()
+	if !strings.Contains(err.Error(), expected) {
+		t.Errorf("expected error to contain %q, got %q", expected, err.Error())
+	}
+}

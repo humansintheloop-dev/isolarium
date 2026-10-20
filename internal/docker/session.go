@@ -7,25 +7,40 @@ import (
 )
 
 func CopyClaudeCredentials(name, credentials string) error {
-	mkdirArgs := BuildCreateClaudeDirCommand(name)
-	cmd := exec.Command(mkdirArgs[0], mkdirArgs[1:]...)
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("failed to create .claude directory: %w\noutput: %s", err, output)
+	if err := runContainerCommand(BuildCreateClaudeDirCommand(name), "failed to create .claude directory"); err != nil {
+		return err
 	}
 
-	writeArgs := BuildWriteCredentialsCommand(name)
-	cmd = exec.Command(writeArgs[0], writeArgs[1:]...)
+	if err := writeCredentials(name, credentials); err != nil {
+		return err
+	}
+
+	if err := runContainerCommand(BuildChmodCredentialsCommand(name), "failed to set credentials permissions"); err != nil {
+		return err
+	}
+
+	return MarkOnboardingComplete(name)
+}
+
+func MarkOnboardingComplete(name string) error {
+	return runContainerCommand(BuildMarkOnboardingCompleteCommand(name), "failed to mark Claude onboarding complete")
+}
+
+func writeCredentials(name, credentials string) error {
+	args := BuildWriteCredentialsCommand(name)
+	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Stdin = strings.NewReader(credentials)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("failed to write credentials: %w\noutput: %s", err, output)
 	}
+	return nil
+}
 
-	chmodArgs := BuildChmodCredentialsCommand(name)
-	cmd = exec.Command(chmodArgs[0], chmodArgs[1:]...)
+func runContainerCommand(args []string, failureDescription string) error {
+	cmd := exec.Command(args[0], args[1:]...)
 	if output, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("failed to set credentials permissions: %w\noutput: %s", err, output)
+		return fmt.Errorf("%s: %w\noutput: %s", failureDescription, err, output)
 	}
-
 	return nil
 }
 
@@ -47,5 +62,24 @@ func BuildChmodCredentialsCommand(name string) []string {
 	return []string{
 		"docker", "exec", name,
 		"chmod", "600", "/home/isolarium/.claude/.credentials.json",
+	}
+}
+
+const markOnboardingCompleteScript = `import json, os
+path = os.path.expanduser("~/.claude.json")
+try:
+    with open(path) as f:
+        config = json.load(f)
+except (OSError, ValueError):
+    config = {}
+config["hasCompletedOnboarding"] = True
+with open(path, "w") as f:
+    json.dump(config, f, indent=2)
+`
+
+func BuildMarkOnboardingCompleteCommand(name string) []string {
+	return []string{
+		"docker", "exec", name,
+		"python3", "-c", markOnboardingCompleteScript,
 	}
 }

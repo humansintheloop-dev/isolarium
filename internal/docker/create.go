@@ -51,8 +51,11 @@ func (c *Creator) BuildImage(contextDir string) error {
 
 func (c *Creator) StartContainer(name, workDir string) error {
 	args := BuildRunCommand(name, workDir, c.ImageTag, c.Worktree)
-	_, err := c.Runner.Run(args[0], args[1:]...)
-	return err
+	output, err := c.Runner.Run(args[0], args[1:]...)
+	if err != nil {
+		return describeStartFailure(workDir, output, err)
+	}
+	return nil
 }
 
 func (c *Creator) WriteMetadata(name, workDir string) error {
